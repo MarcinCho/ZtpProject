@@ -1,0 +1,9 @@
+{
+  "configProperties": {
+      "System.GC.Server": false,
+      "System.GC.Concurrent": false, 
+      "System.GC.LOHThreshold": 85000,
+      "System.GC.HeapHardLimit": 16106127360,
+      "System.GC.ConserveMemory": 0
+  }
+}
