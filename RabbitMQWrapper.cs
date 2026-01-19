@@ -10,47 +10,30 @@ using System.Diagnostics;
 
 namespace ZtpProjekt
 {
-    // ==========================================
-    // KLASY DANYCH (MOGĄ BYĆ W TYM SAMYM PLIKU)
-    // ==========================================
-
-    /// <summary>
-    /// Paczka z zadaniem wysyłana od Mastera do Workera.
-    /// </summary>
     public class WorkChunk
     {
         public Guid JobId { get; set; }
         public int ChunkId { get; set; }
 
-        // Parametry testu
         public int Iterations { get; set; }
         public int SmallSize { get; set; }
         public int LargeSize { get; set; }
         public bool UseSimd { get; set; }
         public bool UseAffinity { get; set; }
 
-        // Gdzie Worker ma odesłać raport (nazwa kolejki zwrotnej)
         public string? ReplyToQueue { get; set; }
     }
 
-    /// <summary>
-    /// Raport wysyłany od Workera do Mastera po zakończeniu pracy.
-    /// </summary>
     public class WorkResult
     {
         public int ChunkId { get; set; }
-        public long DurationMs { get; set; } // Czas wykonania obliczeń
-        public string WorkerHost { get; set; } = "Unknown"; // Nazwa maszyny workera
+        public long DurationMs { get; set; }
+        public string WorkerHost { get; set; } = "Unknown";
     }
-
-    // ==========================================
-    // GŁÓWNA KLASA WRAPPERA RABBITMQ
-    // ==========================================
 
     public class RabbitMqWrapper
     {
-        // Funkcja, którą Worker wykona po otrzymaniu paczki.
-        // Przyjmuje WorkChunk, zwraca czas wykonania (long) w ms.
+
         private readonly Func<WorkChunk, long>? _workerAction;
 
         public RabbitMqWrapper(Func<WorkChunk, long>? workerAction)
@@ -58,9 +41,6 @@ namespace ZtpProjekt
             _workerAction = workerAction;
         }
 
-        // ---------------------------------------------------------
-        // LOGIKA MASTERA (NADAWCA + MONITORING)
-        // ---------------------------------------------------------
         public async Task SendWorkChunksAndMonitorAsync(
             string hostName,
             string workQueueName,
@@ -73,14 +53,11 @@ namespace ZtpProjekt
         {
             var factory = new ConnectionFactory { HostName = hostName };
 
-            // Master używa 'await using', bo po zakończeniu funkcji zamykamy połączenie
             await using var connection = await factory.CreateConnectionAsync();
             await using var channel = await connection.CreateChannelAsync();
 
-            // 1. Deklaracja głównej kolejki zadań
             await channel.QueueDeclareAsync(queue: workQueueName, durable: false, exclusive: false, autoDelete: false, arguments: null);
 
-            // 2. Deklaracja tymczasowej kolejki na wyniki (unikalna nazwa)
             string replyQueueName = $"results_{Guid.NewGuid()}";
             await channel.QueueDeclareAsync(queue: replyQueueName, durable: false, exclusive: false, autoDelete: true, arguments: null);
 
@@ -91,9 +68,8 @@ namespace ZtpProjekt
             Console.WriteLine($"[MASTER] Generuję {numberOfChunks} zadań po {iterPerChunk} iteracji.");
             Console.WriteLine($"[MASTER] Oczekiwanie na wyniki w kolejce: {replyQueueName}");
 
-            // --- PRZYGOTOWANIE ODBIORU WYNIKÓW ---
             var results = new ConcurrentBag<WorkResult>();
-            var tcs = new TaskCompletionSource<bool>(); // To pozwoli nam czekać na koniec
+            var tcs = new TaskCompletionSource<bool>();
             int receivedCount = 0;
 
             var consumer = new AsyncEventingBasicConsumer(channel);
@@ -108,21 +84,18 @@ namespace ZtpProjekt
                     results.Add(result);
                     int current = System.Threading.Interlocked.Increment(ref receivedCount);
 
-                    // Aktualizacja paska postępu w tej samej linii
                     Console.Write($"\r[MASTER] Postęp: {current}/{numberOfChunks} | Ostatni: {result.WorkerHost} ({result.DurationMs}ms)   ");
 
                     if (current >= numberOfChunks)
                     {
-                        tcs.TrySetResult(true); // Odblokuj Mastera, mamy komplet
+                        tcs.TrySetResult(true);
                     }
                 }
                 await Task.CompletedTask;
             };
 
-            // Uruchom nasłuchiwanie na kolejce wyników
             await channel.BasicConsumeAsync(queue: replyQueueName, autoAck: true, consumer: consumer);
 
-            // --- WYSYŁANIE ZADAŃ ---
             Console.WriteLine("\n[MASTER] Start wysyłania...");
             var stopwatch = Stopwatch.StartNew();
 
@@ -137,7 +110,7 @@ namespace ZtpProjekt
                     LargeSize = largeSize,
                     UseSimd = useSimd,
                     UseAffinity = useAffinity,
-                    ReplyToQueue = replyQueueName // <--- Mówimy workerowi gdzie odpisać
+                    ReplyToQueue = replyQueueName
                 };
 
                 string json = JsonConvert.SerializeObject(chunk);
@@ -145,15 +118,11 @@ namespace ZtpProjekt
             }
 
             Console.WriteLine($"[MASTER] Wysłano {numberOfChunks} zadań. Czekam na Workery...");
-
-            // --- OCZEKIWANIE NA KONIEC ---
-            await tcs.Task; // Czeka aż consumer zbierze wszystkie odpowiedzi
+            await tcs.Task;
             stopwatch.Stop();
 
-            // --- PODSUMOWANIE ---
             PrintSummary(results, stopwatch.Elapsed);
 
-            // Sprzątanie: usuwamy tymczasową kolejkę wyników
             await channel.QueueDeleteAsync(replyQueueName);
         }
 
@@ -176,20 +145,15 @@ namespace ZtpProjekt
             Console.WriteLine(new string('=', 40));
         }
 
-        // ---------------------------------------------------------
-        // LOGIKA WORKERA (ODBIORCA + WYKONAWCA)
-        // ---------------------------------------------------------
         public async Task StartWorkerAsync(string hostName, string queueName)
         {
             var factory = new ConnectionFactory { HostName = hostName };
 
-            // Worker NIE używa 'using' dla connection, bo musi działać w tle po wyjściu z tej metody
             var connection = await factory.CreateConnectionAsync();
             var channel = await connection.CreateChannelAsync();
 
             await channel.QueueDeclareAsync(queue: queueName, durable: false, exclusive: false, autoDelete: false, arguments: null);
 
-            // QoS: Pobieraj tylko 1 zadanie na raz, żeby rozkład pracy był sprawiedliwy
             await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false);
 
             string myHostName = System.Net.Dns.GetHostName();
@@ -211,10 +175,7 @@ namespace ZtpProjekt
                     {
                         Console.WriteLine($"[WORKER] Przetwarzam paczkę #{chunk.ChunkId} (Job: {chunk.JobId})...");
 
-                        // WYKONANIE PRACY (zdefiniowanej w Program.cs)
                         long duration = _workerAction(chunk);
-
-                        // ODSYŁANIE WYNIKU (jeśli Master podał kolejkę zwrotną)
                         if (!string.IsNullOrEmpty(chunk.ReplyToQueue))
                         {
                             var result = new WorkResult
@@ -230,13 +191,11 @@ namespace ZtpProjekt
                         }
                     }
 
-                    // Potwierdzenie wykonania (zadanie znika z kolejki roboczej)
                     await channel.BasicAckAsync(deliveryTag: ea.DeliveryTag, multiple: false);
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"[BŁĄD WORKERA] {ex.Message}");
-                    // Opcjonalnie: BasicNack w razie błędu, żeby zadanie trafiło do kogoś innego
                 }
             };
 
@@ -245,7 +204,6 @@ namespace ZtpProjekt
             Console.WriteLine("Naciśnij [Enter], aby zamknąć Workera.");
             Console.ReadLine();
 
-            // Sprzątanie przy zamykaniu
             await channel.CloseAsync();
             await connection.CloseAsync();
         }
