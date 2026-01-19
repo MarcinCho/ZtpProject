@@ -32,24 +32,38 @@ namespace ZtpProjekt
         [GlobalSetup]
         public void Setup()
         {
-            // Alokacja pamięci przed testem
+            // 1. Alokacja pamięci
             _data = new byte[Size];
             new Random(42).NextBytes(_data);
 
-            // KONFIGURACJA AFFINITY
-            // Ustawiamy to w Setupie, aby narzut systemowy zmiany affinity 
-            // nie był wliczany do czasu trwania benchmarka!
+            // 2. Obliczanie maski (Naprawa błędu "The name 'mask' does not exist")
+            long mask;
+
             if (UseAffinity)
             {
-                // Przypięcie do pierwszych N rdzeni (zgodnie z liczbą Threads)
-                long mask = (1L << Threads) - 1;
-                Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)mask;
+                // Jeśli Threads = 4, przesuwamy bit o 4 w lewo (10000) i odejmujemy 1 (01111)
+                // Wynik: Używamy rdzeni 0, 1, 2, 3
+                mask = (1L << Threads) - 1;
             }
             else
             {
-                // Reset (użycie wszystkich rdzeni)
-                long mask = (1L << Environment.ProcessorCount) - 1;
+                // Reset: Używamy wszystkich dostępnych rdzeni
+                mask = (1L << Environment.ProcessorCount) - 1;
+            }
+
+            // 3. Aplikowanie Affinity (zabezpieczone try-catch dla Linuxa!)
+            try
+            {
                 Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)mask;
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // Na Linuxie może to nie zadziałać w pewnych konfiguracjach - ignorujemy
+                Console.WriteLine($"[OSTRZEŻENIE] Nie można ustawić Affinity na tej platformie.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BŁĄD] Błąd ustawiania Affinity: {ex.Message}");
             }
         }
 

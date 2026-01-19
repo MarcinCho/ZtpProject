@@ -1,279 +1,197 @@
 using System;
 using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
-using System.Runtime;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using BenchmarkDotNet.Running;
 
-[assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
+// Importy do BenchmarkDotNet
+using BenchmarkDotNet.Configs;
+using BenchmarkDotNet.Jobs;
+using BenchmarkDotNet.Running;
+using BenchmarkDotNet.Toolchains.InProcess.Emit;
 
 namespace ZtpProjekt
 {
     class Program
     {
+        // Globalny worek na obiekty - służy do symulacji wycieku pamięci w Workerze
+        static ConcurrentBag<object> _workerGlobalBag = new ConcurrentBag<object>();
+
         static async Task Main(string[] args)
         {
-            Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine("Wybierz tryb pracy:");
-            Console.WriteLine("1. Tryb Interaktywny (Wpisz parametry ręcznie)");
-            Console.WriteLine("2. Tryb Zdalny (Nasłuchuj RabbitMQ)");
-            Console.WriteLine("3. Tryb BenchmarkDotNet (Precyzyjny pomiar SIMD vs Scalar)"); // <-- NOWE
-            Console.Write("Twój wybór [1]: ");
+            Console.WriteLine("========================================");
+            Console.WriteLine("   SYSTEM ROZPROSZONY (RabbitMQ + SIMD) ");
+            Console.WriteLine("========================================");
+            Console.WriteLine("1. Tryb Interaktywny (Lokalny - Benchmark ręczny)");
+            Console.WriteLine("2. Tryb WORKER (Odbiorca - Przetwarza zadania)");
+            Console.WriteLine("3. Tryb BENCHMARK (BenchmarkDotNet - Precyzyjny)");
+            Console.WriteLine("4. Tryb MASTER (Nadawca - Zarządza klastrem)");
+            Console.Write("\nWybór: ");
 
             var mode = Console.ReadLine();
 
-            if (mode == "3")
+            if (mode == "4") // --- MASTER ---
             {
-                // --- URUCHAMIANIE BENCHMARKDOTNET ---
-                // To przejmuje kontrolę nad konsolą i wykonuje testy zdefiniowane w SimdBenchmarks.cs
-                var summary = BenchmarkRunner.Run<SimdBenchmarks>();
-                return; // Po zakończeniu benchmarka kończymy program
-            }
-            else if (mode == "2")
-            {
-                // --- TRYB RABBITMQ ---
-                // Przekazujemy naszą funkcję statyczną jako delegat
-                var wrapper = new RabbitMqWrapper(RunMixedBenchmark);
-                await wrapper.StartListeningAsync("localhost", "ztp_test_queue");
-            }
-            else
-            {
+                Console.Write("IP RabbitMQ [Enter=localhost]: ");
+                string host = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(host)) host = "localhost";
 
-                while (true)
+                Console.Write("Liczba paczek (Workers) [np. 20]: ");
+                int chunks = int.Parse(Console.ReadLine() ?? "20");
+
+                Console.Write("Łączna liczba iteracji [np. 50000]: ");
+                int totalIter = int.Parse(Console.ReadLine() ?? "50000");
+
+                Console.Write("Rozmiar MAŁEGO obiektu (bajtów) [20480]: ");
+                string? sInput = Console.ReadLine();
+                int smallSize = string.IsNullOrEmpty(sInput) ? 20480 : int.Parse(sInput);
+
+                Console.Write("Rozmiar DUŻEGO obiektu (bajtów) [15MB]: ");
+                string? lInput = Console.ReadLine();
+                int largeSize = string.IsNullOrEmpty(lInput) ? 15728640 : int.Parse(lInput);
+
+                Console.Write("Użyć SIMD? (t/n): ");
+                bool useSimd = (Console.ReadLine()?.ToLower() == "t");
+
+                Console.Write("Włączyć Affinity? (t/n): ");
+                bool useAffinity = (Console.ReadLine()?.ToLower() == "t");
+
+                // Używamy wrappera z metodą monitorującą (null, bo Master nie wykonuje pracy)
+                var wrapper = new RabbitMqWrapper(null);
+                await wrapper.SendWorkChunksAndMonitorAsync(host, "ztp_work_queue", chunks, totalIter, smallSize, largeSize, useSimd, useAffinity);
+            }
+            else if (mode == "2") // --- WORKER ---
+            {
+                Console.Write("IP RabbitMQ [Enter=localhost]: ");
+                string host = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(host)) host = "localhost";
+
+                // Definicja pracy Workera. Zwraca 'long' (czas wykonania w ms)
+                Func<WorkChunk, long> doWork = (chunk) =>
                 {
-                    Console.WriteLine("\n--- KONFIGURACJA TESTU ---");
+                    // Ustawienie Affinity (jeśli zadano)
+                    if (chunk.UseAffinity)
+                    {
+                        try
+                        {
+                            // Przypina proces do wszystkich dostępnych rdzeni (reset maski) lub losowo
+                            // Tutaj dla uproszczenia na Linuxie często pomijamy specyficzne maski per wątek w tym trybie
+                            Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)((1L << Environment.ProcessorCount) - 1);
+                        }
+                        catch { /* Ignorujemy błędy na Linux/Docker */ }
+                    }
 
-                    // 1. Małe obiekty
-                    Console.Write("Rozmiar MAŁEGO obiektu (bajtów) [Domyślnie 20480]: ");
-                    string? sSizeInput = Console.ReadLine();
-                    int smallSize = string.IsNullOrEmpty(sSizeInput) ? 20480 : int.Parse(sSizeInput);
+                    // 1. Alokacja
+                    byte[] smallObj = new byte[chunk.SmallSize];
+                    byte[] largeObj = new byte[chunk.LargeSize];
+                    new Random().NextBytes(largeObj); // Symulacja danych
 
-                    // 2. Duże obiekty
-                    Console.Write("Rozmiar DUŻEGO obiektu (bajtów) [Domyślnie 15728640 (15MB)]: ");
-                    string? lSizeInput = Console.ReadLine();
-                    int largeSize = string.IsNullOrEmpty(lSizeInput) ? 15728640 : int.Parse(lSizeInput);
+                    var sw = Stopwatch.StartNew();
 
-                    // 3. Iteracje
-                    Console.Write("Liczba iteracji (par obiektów) [Domyślnie 2000]: ");
-                    string? countInput = Console.ReadLine();
-                    int iterations = string.IsNullOrEmpty(countInput) ? 2000 : int.Parse(countInput);
+                    // 2. Wykonanie pętli
+                    for (int i = 0; i < chunk.Iterations; i++)
+                    {
+                        if (chunk.UseSimd) TransformDataSimd(largeObj);
+                        else TransformDataScalar(largeObj);
 
-                    // 4. SIMD
-                    Console.Write("Użyć SIMD? (t/n): ");
-                    string? useSimd = Console.ReadLine();
+                        // 3. Symulacja wycieku pamięci (co 100 iteracji)
+                        if (i % 100 == 0) _workerGlobalBag.Add(new byte[100]); // Dodajemy mały śmieć
+                    }
 
-                    // 5. Wątki
-                    int maxCores = Environment.ProcessorCount;
-                    Console.Write($"Liczba wątków (Rdzenie: {maxCores}) [Domyślnie 1]: ");
-                    string? threadsInput = Console.ReadLine();
-                    int threads = string.IsNullOrEmpty(threadsInput) ? 1 : int.Parse(threadsInput);
+                    sw.Stop();
 
-                    // 6. Affinity
-                    Console.Write("Włączyć Processor Affinity? (t/n) [Domyślnie 'n']: ");
-                    string? affInput = Console.ReadLine();
-                    bool useAffinity = !string.IsNullOrEmpty(affInput) && affInput.ToLower() == "n";
+                    // Zwracamy czas wykonania do raportu
+                    return sw.ElapsedMilliseconds;
+                };
 
-                    Console.ForegroundColor = ConsoleColor.Yellow;
-                    Console.WriteLine("\n--- URUCHAMIAM TEST ---");
-                    Console.ResetColor();
+                var wrapper = new RabbitMqWrapper(doWork);
+                await wrapper.StartWorkerAsync(host, "ztp_work_queue");
+            }
+            else if (mode == "3") // --- BENCHMARKDOTNET ---
+            {
+                Console.WriteLine("--- URUCHAMIAM BENCHMARKDOTNET (In-Process) ---");
 
-                    RunMixedBenchmark(smallSize, largeSize, iterations, useSimd, threads, useAffinity);
+                // Konfiguracja naprawiająca błąd na Linuxie/Dockerze (InProcessEmitToolchain)
+                var config = ManualConfig.Create(DefaultConfig.Instance)
+                    .AddJob(Job.ShortRun
+                    .WithToolchain(InProcessEmitToolchain.Instance));
 
-                    Console.WriteLine("\nNaciśnij dowolny klawisz, aby powtórzyć test...");
-                    Console.ReadKey();
-                }
+                BenchmarkRunner.Run<SimdBenchmarks>(config);
+            }
+            else // --- TRYB LOKALNY (STARY) ---
+            {
+                Console.WriteLine("Uruchamianie testu lokalnego...");
+                RunMixedBenchmark(20480, 1024 * 1024, 5000, "t", 4, true);
             }
         }
 
-        static void RunMixedBenchmark(int smallSize, int largeSize, int iterations, string? useSimd, int maxThreads, bool setAffinity)
-        {
-            // --- KROK 1: DIAGNOSTYKA KONFIGURACJI (.runtimeconfig.json) ---
-            Console.WriteLine("\n[1. KONFIGURACJA RUNTIME (z pliku config)]");
+        // --- METODY OBLICZENIOWE (SIMD / SCALAR) ---
 
-            // Helper do pobierania wartości z AppContext (tam lądują ustawienia z runtimeconfig.json)
-            // Jeśli wartości nie ma, zwraca "Domyślne"
-            string GetConfigValue(string key)
-            {
-                var val = AppContext.GetData(key);
-                return val != null ? val.ToString() : "[Domyślne]";
-            }
-
-            // Odczyt kluczowych parametrów GC
-            Console.WriteLine($"-> System.GC.Server:          {GetConfigValue("System.GC.Server")}");
-            Console.WriteLine($"-> System.GC.HeapHardLimit:   {GetConfigValue("System.GC.HeapHardLimit")}");
-            Console.WriteLine($"-> System.GC.LOHThreshold:    {GetConfigValue("System.GC.LOHThreshold")}");
-            Console.WriteLine($"-> System.GC.Concurrent:      {GetConfigValue("System.GC.Concurrent")}");
-            Console.WriteLine($"-> System.GC.ConserveMemory:  {GetConfigValue("System.GC.ConserveMemory")}");
-
-            // --- KROK 2: WERYFIKACJA EFEKTU (Czy ustawienia zadziałały?) ---
-            var gcInfo = GC.GetGCMemoryInfo();
-            Console.WriteLine("\n[2. AKTYWNY STAN GC (Efekt ustawień)]");
-
-            // Sprawdzamy tryb Server/Workstation
-            string mode = GCSettings.IsServerGC ? "Server GC (Wydajność)" : "Workstation GC (Responsywność)";
-            Console.WriteLine($"-> Tryb pracy: {mode}");
-
-            // Sprawdzamy limit pamięci (Jeśli HardLimit zadziałał, ta wartość będzie mu równa)
-            double limitMb = gcInfo.TotalAvailableMemoryBytes / 1024.0 / 1024.0;
-            Console.WriteLine($"-> Limit Pamięci (HardLimit): {limitMb:F2} MB");
-
-            Console.WriteLine($"-> SIMD Aktywne: {Vector.IsHardwareAccelerated}");
-
-            // --- KROK 3: START TESTU (Reszta kodu bez zmian) ---
-            var persistentBag = new ConcurrentBag<object>();
-            long totalAllocatedBytes = 0;
-            Stopwatch sw = Stopwatch.StartNew();
-
-            var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = maxThreads };
-
-            try
-            {
-                Parallel.For(0, iterations, parallelOptions, (i) =>
-                {
-                    if (setAffinity && maxThreads == 1)
-                        Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)1;
-
-                    // Alokacja SOH
-                    byte[] smallObj = new byte[smallSize];
-                    smallObj[0] = 0xFF;
-
-                    // Alokacja LOH
-                    byte[] largeObj = new byte[largeSize];
-                    largeObj[0] = (byte)(i % 255);
-
-                    // Obliczenia (CPU Stress)
-                    if (useSimd == "t") TransformDataSimd(largeObj);
-                    else TransformDataScalar(largeObj);
-
-                    // Retencja
-                    if (i % 5 == 0) persistentBag.Add(smallObj);
-                    if (i % 20 == 0) persistentBag.Add(largeObj);
-
-                    Interlocked.Add(ref totalAllocatedBytes, smallSize + largeSize);
-                });
-            }
-            catch (OutOfMemoryException)
-            {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine("\n[CRITICAL] Out Of Memory! Przekroczono limit pamięci.");
-                Console.ResetColor();
-            }
-
-            sw.Stop();
-
-            // --- WYNIKI ---
-            Console.WriteLine("\n[3. WYNIKI]");
-            Console.WriteLine($"-> Czas: {sw.ElapsedMilliseconds} ms");
-            Console.WriteLine($"-> Pamięć 'żywa' (RAM): {GC.GetTotalMemory(false) / 1024.0 / 1024.0:F2} MB");
-
-            Console.WriteLine("\n[GC STATS]");
-            Console.WriteLine($"-> Gen 0: {GC.CollectionCount(0)}");
-            Console.WriteLine($"-> Gen 1: {GC.CollectionCount(1)}");
-            Console.WriteLine($"-> Gen 2: {GC.CollectionCount(2)}");
-
-            // Cleanup
-            persistentBag.Clear();
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-
-            if (setAffinity && maxThreads == 1)
-                Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)((1 << Environment.ProcessorCount) - 1);
-        }
-
-        static void TransformDataSimd(byte[] data)
+        public static void TransformDataSimd(byte[] data)
         {
             int vecSize = Vector<byte>.Count;
-            int iterationsPerPixel = 1; // Musi być tyle samo co w Scalar!
+            var vOne = new Vector<byte>(1);
 
-            // Stałe wektory
-            var vXor = new Vector<byte>(0b10101010);
-            var vThree = new Vector<byte>(3);
-
+            // Przetwarzamy wektorami
             int i = 0;
-            // Główna pętla po danych (krok co wektor)
             for (; i <= data.Length - vecSize; i += vecSize)
             {
                 var v = new Vector<byte>(data, i);
-
-                // Wewnętrzna pętla obciążająca CPU
-                for (int k = 0; k < iterationsPerPixel; k++)
-                {
-                    // Symulacja tych samych operacji co w Scalar, ale na wektorach
-
-                    // 1. Dodanie licznika pętli (k) - tworzymy wektor z wartości 'k'
-                    // Uwaga: rzutowanie k na byte, więc licznik się przekręci co 256, ale to ok dla stresu
-                    var vK = new Vector<byte>((byte)k);
-
-                    v = Vector.Add(v, vK);
-
-                    // 2. Mnożenie przez 3 (Vector<byte> nie ma Multiply w starszych .NET, więc dodajemy)
-                    var vTimes2 = Vector.Add(v, v);
-                    v = Vector.Add(vTimes2, v);
-
-                    // 3. XOR
-                    v = Vector.Xor(v, vXor);
-
-                    // 4. Bitwise Shift (niestety Vector nie ma prostego shift dla byte, 
-                    // symulujemy to przez AND i OR dla uproszczenia obciążenia, ale żeby "zmęczyć" CPU)
-                    var vShift1 = Vector.BitwiseAnd(v, new Vector<byte>(0xF0));
-                    var vShift2 = Vector.BitwiseAnd(v, new Vector<byte>(0x0F));
-                    v = Vector.Xor(vShift1, vShift2); // prosta zamiana
-
-                    // 5. Odejmowanie
-                    v = Vector.Subtract(v, vK);
-                }
-
+                v = Vector.Add(v, vOne);
                 v.CopyTo(data, i);
             }
 
-            // Ogon (Scalar) - dla resztki danych
+            // Doczytujemy końcówkę (jeśli tablica nie dzieli się przez rozmiar wektora)
             for (; i < data.Length; i++)
             {
-                byte val = data[i];
-                for (int k = 0; k < iterationsPerPixel; k++)
-                {
-                    int temp = val;
-                    temp = (temp + k) * 3;
-                    temp = temp ^ 0b10101010;
-                    temp = (temp >> 2) | (temp << 6);
-                    temp = temp - k;
-                    val = (byte)temp;
-                }
-                data[i] = val;
+                data[i]++;
             }
         }
 
-        static void TransformDataScalar(byte[] data)
+        public static void TransformDataScalar(byte[] data)
         {
-            // Liczba operacji na każdym pojedynczym pikselu
-            // Zwiększaj to, jeśli test nadal jest za szybki (np. na 500)
-            int iterationsPerPixel = 1;
-
             for (int i = 0; i < data.Length; i++)
             {
-                byte val = data[i];
+                data[i]++;
+            }
+        }
 
-                // Wewnętrzna pętla obciążająca CPU (niezależna od RAM)
-                for (int k = 0; k < iterationsPerPixel; k++)
+        // --- STARY TEST LOKALNY (Z POPRAWIONYM AFFINITY) ---
+        static void RunMixedBenchmark(int smallSize, int largeSize, int iterations, string? useSimd, int maxThreads, bool setAffinity)
+        {
+            Console.WriteLine($"Start Mixed Benchmark. Threads: {maxThreads}, Affinity: {setAffinity}");
+
+            // Obliczanie maski bitowej
+            long mask = (1L << Environment.ProcessorCount) - 1; // Domyślnie wszystkie
+            if (setAffinity && maxThreads < Environment.ProcessorCount)
+            {
+                mask = (1L << maxThreads) - 1;
+            }
+
+            var options = new ParallelOptions { MaxDegreeOfParallelism = maxThreads };
+
+            var sw = Stopwatch.StartNew();
+
+            Parallel.For(0, iterations, options, (i) =>
+            {
+                // Ustawianie Affinity wewnątrz wątku
+                if (setAffinity)
                 {
-                    // Seria operacji bitowych i arytmetycznych
-                    // Rzutujemy na int, żeby nie tracić danych przy przepełnieniu, a na końcu wracamy do byte
-                    int temp = val;
-
-                    temp = (temp + k) * 3;     // Mnożenie
-                    temp = temp ^ 0b10101010;  // XOR
-                    temp = (temp >> 2) | (temp << 6); // Przesunięcia bitowe (Shift/Rotate)
-                    temp = temp - k;           // Odejmowanie
-
-                    val = (byte)temp;
+                    try
+                    {
+                        Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)mask;
+                    }
+                    catch { /* Ignoruj błąd na Linuxie */ }
                 }
 
-                data[i] = val;
-            }
+                byte[] data = new byte[largeSize];
+                if (useSimd == "t") TransformDataSimd(data);
+                else TransformDataScalar(data);
+            });
+
+            sw.Stop();
+            Console.WriteLine($"Czas lokalny: {sw.ElapsedMilliseconds} ms");
         }
     }
 }
