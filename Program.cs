@@ -75,7 +75,7 @@ namespace ZtpProjekt
                     // 1. Alokacja
                     byte[] smallObj = new byte[chunk.SmallSize];
                     byte[] largeObj = new byte[chunk.LargeSize];
-                    new Random().NextBytes(largeObj); 
+                    new Random().NextBytes(largeObj);
 
                     var sw = Stopwatch.StartNew();
 
@@ -136,7 +136,8 @@ namespace ZtpProjekt
                 data[i]++;
             }
         }
-        static void RunMixedBenchmark(int smallSize, int largeSize, int iterations, string? useSimd, int maxThreads, bool setAffinity)
+        static void RunMixedBenchmark(int smallSize, int largeSize, int iterations,
+        string? useSimd, int maxThreads, bool setAffinity)
         {
             Console.WriteLine($"Start Mixed Benchmark. Threads: {maxThreads}, Affinity: {setAffinity}");
 
@@ -158,7 +159,7 @@ namespace ZtpProjekt
                     {
                         Process.GetCurrentProcess().ProcessorAffinity = (IntPtr)mask;
                     }
-                    catch {  }
+                    catch { }
                 }
 
                 byte[] data = new byte[largeSize];
